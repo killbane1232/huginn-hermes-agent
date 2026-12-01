@@ -1,0 +1,33 @@
+name: huginn
+label: Huginn
+kind: platform
+version: 0.1.0
+description: Connect Hermes Agent to Huginn Messenger through Huginn Bot API.
+python_dependencies:
+  - "httpx>=0.28.1,<1"
+requires_env:
+  - name: HUGINN_BOT_API_URL
+    description: "Huginn Bot API base URL, e.g. http://127.0.0.1:8081"
+    password: false
+  - name: HUGINN_BOT_API_TOKEN
+    description: "The BOT_API_TOKEN of the Huginn Bot API service"
+    password: true
+optional_env:
+  - name: HUGINN_ALLOWED_USERS
+    description: "Comma-separated full peer keys (login:signature) allowed in direct messages"
+    password: false
+  - name: HUGINN_GROUP_ALLOWED_CHATS
+    description: "Comma-separated group UUIDs; permits every member of these groups"
+    password: false
+  - name: HUGINN_ALLOW_ALL_USERS
+    description: "Allow every sender (default false)"
+    password: false
+  - name: HUGINN_HOME_CHANNEL
+    description: "Default peer key or group UUID for scheduled messages"
+    password: false
+  - name: HUGINN_POLL_TIMEOUT
+    description: "Long-poll timeout in seconds, 1..30 (default 25)"
+    password: false
+  - name: HUGINN_REQUEST_TIMEOUT
+    description: "HTTP timeout in seconds, 1..120 (default 10)"
+    password: false

@@ -1,0 +1,23 @@
+name: Test Huginn plugin
+on: [push, pull_request, workflow_dispatch]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ['3.11', '3.13']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: NousResearch/hermes-agent
+          ref: 0f3d79346c3aeb267d285d32563422959cd225bd
+          path: .hermes-upstream
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install -e '.[test]'
+      - run: python -m pytest -q
+        env:
+          HERMES_AGENT_PATH: ${{ github.workspace }}/.hermes-upstream
