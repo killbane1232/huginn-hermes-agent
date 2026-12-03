@@ -1,7 +1,7 @@
 name: huginn
 label: Huginn
 kind: platform
-version: 0.1.0
+version: 0.1.1
 description: Connect Hermes Agent to Huginn Messenger through Huginn Bot API.
 python_dependencies:
   - "httpx>=0.28.1,<1"

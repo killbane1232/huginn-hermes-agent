@@ -117,6 +117,92 @@ hermes gateway run
 Для исходящей отправки через инструмент Hermes `send_message` укажите цель
 `huginn:alice:<полный-ключ-подписи>` либо `huginn:<UUID-группы>`.
 
+## Если Huginn не виден в логах
+
+В версии 0.1.0 плагин логировал только ошибки: отсутствие строк Huginn само по
+себе не означало отсутствия подключения. Начиная с 0.1.1 события пишутся через
+стабильный logger `gateway.platforms.huginn`, который попадает в gateway.log.
+Логи не содержат токен, текст сообщений, ключи пиров или пути вложений.
+
+Сначала проверьте **на машине/в контейнере с gateway, под тем же пользователем
+и в том же профиле**, что плагин обнаружен и включён:
+
+```bash
+hermes --version
+hermes plugins list
+hermes gateway status
+hermes logs agent -n 200
+hermes logs errors -n 100
+```
+
+В `plugins list` должна быть строка `huginn` со статусом enabled. Если строки нет,
+проверьте наличие `plugin.yaml`, `__init__.py`, `adapter.py`, `client.py` в каталоге
+плагина активного профиля. Одна установка через `pip install` плагин не регистрирует:
+для этого подпроекта нужны копирование файлов и `hermes plugins enable huginn`
+из инструкции выше. Ошибки обнаружения/импорта ищите также в `agent.log` и
+`errors.log`: logger загрузчика Hermes может не попадать в `gateway.log`.
+
+После копирования обновлённых файлов перезапустите gateway тем же способом,
+которым он был запущен. Для установленной службы:
+
+```bash
+hermes gateway restart
+hermes logs gateway -f
+```
+
+Уровень INFO показывает последовательность:
+
+```text
+Huginn plugin loading (version 0.1.1)
+Huginn platform registered; waiting for gateway configuration
+Huginn connecting to Bot API ...
+Huginn connected: Bot API authentication succeeded; long polling started
+Huginn polling active: Bot API returned a valid update response
+```
+
+Последняя строка может появиться через `HUGINN_POLL_TIMEOUT` секунд. Значения строк:
+
+| Последний этап / ошибка | Что проверять |
+|---|---|
+| Нет `plugin loading` | Каталог/профиль, enabled, загрузчик; возможно, установлена старая копия |
+| `plugin registration failed` | Совместимость версии Hermes, наличие `httpx`; traceback содержит подробности |
+| Есть `registered`, нет `connecting` | Включение канала, URL/токен в активном профиле, `enabled: false` в YAML |
+| `configuration rejected` | Сообщение называет отсутствующий или некорректный параметр |
+| `env auto-enable skipped` | В env отсутствует URL/токен; при полной YAML-конфигурации это нормально |
+| HTTP 401/403 | Токен не совпадает с `BOT_API_TOKEN` сервиса |
+| HTTP 404 | URL/префикс proxy не ведёт на Huginn Bot API |
+| `ConnectError` / `ReadTimeout` | Доступность API из среды gateway; в контейнере localhost означает сам контейнер |
+| `could not acquire ... lock` | Другой Hermes-потребитель того же бота либо недоступен каталог lock-файлов |
+| Есть `polling active`, нет входящих сообщений | Доставка в Huginn и отсутствие второго потребителя `/updates` |
+| Есть `incoming message`, нет ответа | Далее проверяет права доступа и запускает агента сам Hermes; ищите ошибки авторизации/модели |
+
+Для подробных причин игнорирования сообщений и диагностики загрузчика запустите
+gateway в терминале **после остановки существующего экземпляра**:
+
+```bash
+HERMES_PLUGINS_DEBUG=1 hermes gateway run -vv
+```
+
+`-vv` включает DEBUG в stderr (терминале). `hermes logs --level DEBUG` только
+фильтрует уже записанные строки и не включает подробное логирование.
+Строки `message ignored` объясняют отбрасывание собственных ответов, дубликатов,
+сообщений без `msg_id` или без полного ключа собеседника.
+
+Bot API можно проверить без чтения очереди и без отправки сообщений. Эти команды
+используют переменные текущего shell, поэтому их нужно задать отдельно, если
+они есть только в `.env` Hermes:
+
+```bash
+curl --max-time 10 -sS -o /dev/null -w 'HTTP %{http_code}\n' \
+  "${HUGINN_BOT_API_URL%/}/healthz"
+curl --max-time 10 -sS -o /dev/null -w 'HTTP %{http_code}\n' \
+  -H "Authorization: Bearer ${HUGINN_BOT_API_TOKEN}" \
+  "${HUGINN_BOT_API_URL%/}/api/v1/me"
+```
+
+Оба запроса должны вернуть HTTP 200. Не вызывайте `/updates` вручную параллельно
+с gateway: такой запрос заберёт сообщение из его очереди.
+
 ## Ограничения протокола
 
 - HTTP `200 {"status":"ok"}` означает локальное сохранение в Bot API, а не

@@ -16,7 +16,9 @@ from gateway.platforms.event import MessageEvent, MessageType
 
 from .client import HuginnAPIError, HuginnClient, validate_url
 
-logger = logging.getLogger(__name__)
+# A stable gateway namespace also works with Hermes versions whose gateway.log
+# filter does not include third-party plugin module names.
+logger = logging.getLogger("gateway.platforms.huginn")
 MAX_MESSAGE_LENGTH = 16000
 
 
@@ -26,8 +28,14 @@ def _settings(config) -> tuple[str, str, int, float]:
     token = extra_or_secret(extra, "token", "HUGINN_BOT_API_TOKEN")
     if not isinstance(token, str) or not token.strip():
         raise ValueError("HUGINN_BOT_API_TOKEN is required")
-    poll = int(extra_or_secret(extra, "poll_timeout", "HUGINN_POLL_TIMEOUT", 25))
-    timeout = float(extra_or_secret(extra, "request_timeout", "HUGINN_REQUEST_TIMEOUT", 10))
+    try:
+        poll = int(extra_or_secret(extra, "poll_timeout", "HUGINN_POLL_TIMEOUT", 25))
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("HUGINN_POLL_TIMEOUT must be an integer between 1 and 30 seconds") from None
+    try:
+        timeout = float(extra_or_secret(extra, "request_timeout", "HUGINN_REQUEST_TIMEOUT", 10))
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("HUGINN_REQUEST_TIMEOUT must be a number between 1 and 120 seconds") from None
     if not 1 <= poll <= 30:
         raise ValueError("HUGINN_POLL_TIMEOUT must be between 1 and 30 seconds")
     if not 1 <= timeout <= 120:
@@ -39,13 +47,19 @@ def validate_config(config) -> bool:
     try:
         _settings(config)
         return True
-    except (TypeError, ValueError, OverflowError):
+    except (TypeError, ValueError, OverflowError) as exc:
+        logger.warning("Huginn configuration rejected: %s", exc)
         return False
 
 
 def _env_enablement() -> dict | None:
-    if not all(get_scoped_secret(name, "") for name in ("HUGINN_BOT_API_URL", "HUGINN_BOT_API_TOKEN")):
+    missing = [name for name in ("HUGINN_BOT_API_URL", "HUGINN_BOT_API_TOKEN")
+               if not str(get_scoped_secret(name, "") or "").strip()]
+    if missing:
+        logger.info("Huginn env auto-enable skipped: missing %s; YAML configuration may still enable the channel",
+                    ", ".join(missing))
         return None
+    logger.info("Huginn environment configuration found")
     return seed_extra_from_env(
         (("HUGINN_BOT_API_URL", "base_url", None), ("HUGINN_BOT_API_TOKEN", "token", None),
          ("HUGINN_POLL_TIMEOUT", "poll_timeout", None), ("HUGINN_REQUEST_TIMEOUT", "request_timeout", None)),
@@ -99,12 +113,15 @@ class HuginnAdapter(BasePlatformAdapter):
         if self._running:
             return True
         await self.disconnect()
+        logger.info("Huginn connecting to Bot API (poll_timeout=%ss, request_timeout=%ss, reconnect=%s)",
+                    self._poll_timeout, self._request_timeout, is_reconnect)
         self._client = self._make_client()
         try:
             me = await self._client.get_me()
             self._username = me["username"]
             identity = me.get("peer_id") or me.get("id") or self._url
             if not self._acquire_platform_lock("huginn", identity, "Huginn Bot API event consumer"):
+                logger.error("Huginn connection stopped: could not acquire the Bot API consumer lock")
                 await self._client.close()
                 self._client = None
                 return False
@@ -112,17 +129,23 @@ class HuginnAdapter(BasePlatformAdapter):
             self._wire_plugin_handlers(None)
             self._worker_task = asyncio.create_task(self._work(), name="huginn-messages")
             self._poll_task = asyncio.create_task(self._poll(), name="huginn-poll")
+            logger.info("Huginn connected: Bot API authentication succeeded; long polling started")
             return True
         except HuginnAPIError as exc:
             await self.disconnect()
             self._set_fatal_error("huginn_connect", str(exc), retryable=exc.status_code not in {401, 403, 404})
             logger.error("Huginn connection failed: %s", exc)
             return False
-        except BaseException:
+        except asyncio.CancelledError:
+            await self.disconnect()
+            raise
+        except Exception:
+            logger.exception("Huginn connection failed unexpectedly")
             await self.disconnect()
             raise
 
     async def disconnect(self) -> None:
+        was_active = self._running or self._client is not None or self._poll_task is not None
         self._mark_disconnected()
         tasks = [t for t in (self._poll_task, self._worker_task) if t and t is not asyncio.current_task()]
         for task in tasks:
@@ -135,17 +158,25 @@ class HuginnAdapter(BasePlatformAdapter):
             await self._client.close()
             self._client = None
         self._release_platform_lock()
+        if was_active:
+            logger.info("Huginn disconnected: polling stopped and HTTP client closed")
 
     async def _poll(self) -> None:
         delay = 1
+        healthy = False
         while self._running:
             try:
                 event = await self._client.get_update(self._poll_timeout)
+                if not healthy:
+                    logger.info("Huginn polling active: Bot API returned a valid update response")
+                healthy = True
                 delay = 1
                 if event is not None:
                     await self._queue.put(event)
             except HuginnAPIError as exc:
+                healthy = False
                 if exc.status_code in {401, 403, 404}:
+                    logger.error("Huginn polling stopped: %s; check Bot API URL/token and restart the gateway", exc)
                     self._set_fatal_error("huginn_poll", str(exc), retryable=False)
                     await self.disconnect()
                     await self._notify_fatal_error()
@@ -166,27 +197,40 @@ class HuginnAdapter(BasePlatformAdapter):
                 self._queue.task_done()
 
     async def _receive(self, event: dict) -> None:
-        if event.get("type") != "message" or not isinstance(event.get("data"), dict):
+        if event.get("type") != "message":
+            logger.debug("Huginn event ignored: not a message")
+            return
+        if not isinstance(event.get("data"), dict):
+            logger.warning("Huginn message ignored: invalid data object")
             return
         data = event["data"]
         sender, chat_id, text = data.get("from"), data.get("chat_id"), data.get("text")
         if not all(isinstance(value, str) and value for value in (sender, chat_id)):
+            logger.debug("Huginn message ignored: missing sender or chat_id")
             return
-        if sender == self._username or data.get("send_error"):
+        if sender == self._username:
+            logger.debug("Huginn message ignored: own outgoing message")
+            return
+        if data.get("send_error"):
+            logger.debug("Huginn message ignored: saved send_error")
             return
         chat_type = _chat_type(chat_id, sender)
         if chat_type is None or not isinstance(text, str):
+            logger.debug("Huginn message ignored: unsupported chat identity or invalid text")
             return
         if data.get("files"):
             # file_path belongs to the API host, never to the Hermes filesystem.
             text = (text + "\n\n[Вложение Huginn: содержимое недоступно через Bot API.]").strip()
         if not text.strip():
+            logger.debug("Huginn message ignored: empty text and no attachments")
             return
         msg_id = data.get("msg_id")
         if not isinstance(msg_id, str) or not msg_id:
+            logger.debug("Huginn message ignored: missing msg_id")
             return
         key = (chat_id, msg_id)
         if key in self._seen:
+            logger.debug("Huginn message ignored: duplicate msg_id")
             return
         user_id = chat_id if chat_type == "dm" else sender
         source = self.build_source(
@@ -204,6 +248,7 @@ class HuginnAdapter(BasePlatformAdapter):
             user_id=user_id, user_name=sender, message_id=msg_id, timestamp=timestamp,
         )
         # Core owns authorization, command handling, sessions and agent execution.
+        logger.info("Huginn incoming message (%s): forwarding to Hermes authorization and message handling", chat_type)
         await self.handle_message(message)
         self._seen[key] = None
         if len(self._seen) > 2048:
@@ -220,9 +265,11 @@ class HuginnAdapter(BasePlatformAdapter):
                 await self._client.send_text(chat_id, content[offset:offset + MAX_MESSAGE_LENGTH])
                 accepted += 1
             # Bot API does not return a message ID. Do not invent one for edits/receipts.
+            logger.info("Huginn outgoing text accepted by Bot API (chunks=%s; remote delivery unconfirmed)", accepted)
             return SendResult(success=True, raw_response={"status": "ok", "accepted_chunks": accepted})
         except (HuginnAPIError, ValueError) as exc:
             # POST may already have committed: retrying blindly would duplicate a reply.
+            logger.warning("Huginn outgoing text failed after %s accepted chunks: %s", accepted, exc)
             return SendResult(success=False, error=str(exc), retryable=False,
                               raw_response={"accepted_chunks": accepted})
 
@@ -232,10 +279,13 @@ class HuginnAdapter(BasePlatformAdapter):
             return SendResult(success=False, error="Huginn is not connected")
         try:
             data = await self._client.send_file(chat_id, file_path, caption or "", file_name)
+            logger.info("Huginn outgoing document accepted by Bot API (remote delivery unconfirmed)")
             return SendResult(success=True, raw_response=data)
         except OSError:
+            logger.warning("Huginn outgoing document failed: cannot read the attachment")
             return SendResult(success=False, error="Cannot read the attachment")
         except (HuginnAPIError, ValueError) as exc:
+            logger.warning("Huginn outgoing document failed: %s", exc)
             return SendResult(success=False, error=str(exc), retryable=False)
 
     async def get_chat_info(self, chat_id):
@@ -273,7 +323,7 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None,
 def register(ctx) -> None:
     ctx.register_platform(
         name="huginn", label="Huginn", adapter_factory=HuginnAdapter,
-        check_fn=lambda: True, validate_config=validate_config,
+        check_fn=lambda: True, validate_config=validate_config, is_connected=validate_config,
         required_env=["HUGINN_BOT_API_URL", "HUGINN_BOT_API_TOKEN"],
         env_enablement_fn=_env_enablement,
         allowed_users_env="HUGINN_ALLOWED_USERS", allow_all_env="HUGINN_ALLOW_ALL_USERS",

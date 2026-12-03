@@ -19,7 +19,12 @@ def validate_url(value: str) -> str:
     if not isinstance(value, str):
         raise ValueError("HUGINN_BOT_API_URL must be an HTTP(S) URL")
     value = value.strip().rstrip("/")
-    url = urlsplit(value)
+    try:
+        url = urlsplit(value)
+        # Accessing port also validates a malformed/non-numeric port.
+        _ = url.port
+    except ValueError:
+        raise ValueError("HUGINN_BOT_API_URL has an invalid hostname or port") from None
     if (
         url.scheme not in {"http", "https"}
         or not url.hostname
@@ -29,8 +34,6 @@ def validate_url(value: str) -> str:
         or url.fragment
     ):
         raise ValueError("HUGINN_BOT_API_URL must be an HTTP(S) URL without credentials, query or fragment")
-    # Accessing port also validates a malformed/non-numeric port.
-    _ = url.port
     return value
 
 
