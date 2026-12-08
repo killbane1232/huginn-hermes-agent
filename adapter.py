@@ -295,11 +295,11 @@ class HuginnAdapter(HuginnButtonsMixin, BasePlatformAdapter):
         try:
             for offset in range(0, len(content), MAX_MESSAGE_LENGTH):
                 part = content[offset:offset + MAX_MESSAGE_LENGTH]
+                options = {"reply_parameters": {"message_id": reply_to}} if reply_to is not None else {}
                 # Attach a keyboard to the final chunk only.
                 if markup is not None and offset + MAX_MESSAGE_LENGTH >= len(content):
-                    result = await self._client.send_text(chat_id, part, reply_markup=markup)
-                else:
-                    result = await self._client.send_text(chat_id, part)
+                    options["reply_markup"] = markup
+                result = await self._client.send_text(chat_id, part, **options)
                 if isinstance(result.get("message_id"), str):
                     ids.append(result["message_id"])
                 accepted += 1
@@ -318,6 +318,8 @@ class HuginnAdapter(HuginnButtonsMixin, BasePlatformAdapter):
             return SendResult(success=False, error="Huginn is not connected")
         try:
             kwargs = {"reply_markup": metadata["reply_markup"]} if metadata and "reply_markup" in metadata else {}
+            if reply_to is not None:
+                kwargs["reply_parameters"] = {"message_id": reply_to}
             data = await self._client.send_file(chat_id, file_path, caption or "", file_name, **kwargs)
             logger.info("Huginn outgoing document accepted by Bot API (remote delivery unconfirmed)")
             return SendResult(success=True, message_id=data.get("message_id"), raw_response=data)

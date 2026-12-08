@@ -51,6 +51,37 @@ async def test_routes_signed_sender_same_chat_and_deduplicates(config, incoming)
     assert event.raw_message is None  # server-local paths/keys never enter the prompt
 
 
+@pytest.mark.parametrize("with_file", [False, True])
+async def test_ordinary_reply_reaches_hermes(config, incoming, with_file):
+    adapter = HuginnAdapter(config)
+    adapter.handle_message = AsyncMock()
+    incoming["data"]["reply_parameters"] = {"message_id": "original"}
+    if with_file:
+        incoming["data"].update(text="", files=[{"filename": "report.txt"}])
+    await adapter._receive(incoming)
+    event = adapter.handle_message.call_args.args[0]
+    assert event.reply_to_message_id == "original"
+    assert event.message_id == "m1"
+
+
+async def test_outgoing_text_chunks_and_document_keep_reply(config, tmp_path):
+    adapter = HuginnAdapter(config)
+    adapter._client = Mock(send_text=AsyncMock(return_value={"status": "ok"}),
+                           send_file=AsyncMock(return_value={"status": "ok"}))
+    markup = {"inline_keyboard": [[{"text": "OK", "callback_data": "ok"}]]}
+    result = await adapter.send("alice:key", "x" * (MAX_MESSAGE_LENGTH + 1), reply_to="original", metadata={"reply_markup": markup})
+    assert result.success
+    calls = adapter._client.send_text.call_args_list
+    assert len(calls) == 2
+    assert [c.kwargs["reply_parameters"] for c in calls] == [{"message_id": "original"}] * 2
+    assert "reply_markup" not in calls[0].kwargs
+    assert calls[1].kwargs["reply_markup"] == markup
+    path = str(tmp_path / "reply.txt")
+    result = await adapter.send_document("alice:key", path, reply_to="original")
+    assert result.success
+    adapter._client.send_file.assert_awaited_once_with("alice:key", path, "", None, reply_parameters={"message_id": "original"})
+
+
 @pytest.mark.parametrize("field,value", [
     ("from", "hermes"), ("from", ""), ("from", None), ("from", "mallory"),
     ("chat_id", "alice"), ("chat_id", "alice:"), ("text", " "),
