@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import math
+import json
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, quote
 
 import httpx
 
@@ -107,14 +108,14 @@ class HuginnClient:
             raise HuginnAPIError("Huginn Bot API did not acknowledge local acceptance")
         return data
 
-    async def send_text(self, chat_id: str, text: str) -> dict:
+    async def send_text(self, chat_id: str, text: str, *, reply_markup: dict | None = None) -> dict:
         if not chat_id or not text:
             raise ValueError("chat_id and text are required")
         return self._accepted(await self._request(
-            "POST", "/api/v1/messages", json={"chat_id": chat_id, "text": text},
+            "POST", "/api/v1/messages", json={"chat_id": chat_id, "text": text, **({"reply_markup": reply_markup} if reply_markup is not None else {})},
         ))
 
-    async def send_file(self, chat_id: str, file_path: str, caption: str = "", file_name: str | None = None) -> dict:
+    async def send_file(self, chat_id: str, file_path: str, caption: str = "", file_name: str | None = None, *, reply_markup: dict | None = None) -> dict:
         if not chat_id:
             raise ValueError("chat_id is required")
         path = Path(file_path)
@@ -123,6 +124,20 @@ class HuginnClient:
         with path.open("rb") as stream:
             return self._accepted(await self._request(
                 "POST", "/api/v1/files",
-                data={"chat_id": chat_id, "caption": caption},
+                data={"chat_id": chat_id, "caption": caption, **({"reply_markup": json.dumps(reply_markup, ensure_ascii=False)} if reply_markup is not None else {})},
                 files={"file": (Path(file_name).name if file_name else path.name, stream, "application/octet-stream")},
             ))
+
+    async def edit_message(self, chat_id: str, message_id: str, *, text: str | None = None,
+                           reply_markup: dict | None = None, expected_revision: int | None = None,
+                           expected_revision_id: str = "") -> dict:
+        if not chat_id or not message_id or (text is None and reply_markup is None):
+            raise ValueError("chat_id, message_id and text or reply_markup are required")
+        body = {"chat_id": chat_id}
+        if text is not None:
+            body["text"] = text
+        if reply_markup is not None:
+            body["reply_markup"] = reply_markup
+        if expected_revision is not None:
+            body.update(expected_revision=expected_revision, expected_revision_id=expected_revision_id)
+        return self._accepted(await self._request("PATCH", "/api/v1/messages/" + quote(message_id, safe=""), json=body))

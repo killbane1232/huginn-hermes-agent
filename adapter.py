@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import json
 from collections import OrderedDict
 from datetime import datetime, timezone
 from uuid import UUID
@@ -14,6 +15,7 @@ from gateway.platforms._shared import extra_or_secret, get_scoped_secret, seed_e
 from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.platforms.event import MessageEvent, MessageType
 
+from .buttons import HuginnButtonsMixin
 from .client import HuginnAPIError, HuginnClient, validate_url
 
 # A stable gateway namespace also works with Hermes versions whose gateway.log
@@ -92,7 +94,7 @@ def _parse_target_ref(ref: str) -> tuple[str, None] | None:
         return None
 
 
-class HuginnAdapter(BasePlatformAdapter):
+class HuginnAdapter(HuginnButtonsMixin, BasePlatformAdapter):
     MAX_MESSAGE_LENGTH = MAX_MESSAGE_LENGTH
     serial_receive_loop = True
 
@@ -104,6 +106,8 @@ class HuginnAdapter(BasePlatformAdapter):
         self._poll_task: asyncio.Task | None = None
         self._worker_task: asyncio.Task | None = None
         self._queue: asyncio.Queue = asyncio.Queue(maxsize=256)
+        self._cards = OrderedDict()
+        self._button_lock = asyncio.Lock()
         self._seen: OrderedDict[tuple[str, str], None] = OrderedDict()
 
     def _make_client(self) -> HuginnClient:
@@ -157,6 +161,7 @@ class HuginnAdapter(BasePlatformAdapter):
         if self._client:
             await self._client.close()
             self._client = None
+        self._cards.clear()
         self._release_platform_lock()
         if was_active:
             logger.info("Huginn disconnected: polling stopped and HTTP client closed")
@@ -172,7 +177,15 @@ class HuginnAdapter(BasePlatformAdapter):
                 healthy = True
                 delay = 1
                 if event is not None:
-                    await self._queue.put(event)
+                    data = event.get("data")
+                    if isinstance(data, dict) and isinstance(data.get("callback_query"), dict) and str(data["callback_query"].get("data", "")).startswith("h:"):
+                        # Prompt answers must never wait behind an agent blocked on clarify/approval.
+                        try:
+                            await self._receive(event)
+                        except Exception:
+                            logger.warning("Huginn button processing failed")
+                    else:
+                        await self._queue.put(event)
             except HuginnAPIError as exc:
                 healthy = False
                 if exc.status_code in {401, 403, 404}:
@@ -221,6 +234,18 @@ class HuginnAdapter(BasePlatformAdapter):
         if data.get("files"):
             # file_path belongs to the API host, never to the Hermes filesystem.
             text = (text + "\n\n[Вложение Huginn: содержимое недоступно через Bot API.]").strip()
+        query = data.get("callback_query")
+        if query is not None:
+            if not isinstance(query, dict) or not isinstance(query.get("data"), str) or not 1 <= len(query["data"].encode("utf-8")) <= 64:
+                return
+            if await self._handle_button(data):
+                return
+            label = query.get("button_text", "")
+            text = "Нажата кнопка Huginn: " + json.dumps({"text": label, "callback_data": query["data"]}, ensure_ascii=False)
+        markup = data.get("reply_markup")
+        if isinstance(markup, dict) and isinstance(markup.get("inline_keyboard"), list):
+            labels = [[{k: b[k] for k in ("text", "callback_data") if k in b} for b in row if isinstance(b, dict)] for row in markup["inline_keyboard"] if isinstance(row, list)]
+            text += "\n\nКнопки сообщения: " + json.dumps(labels, ensure_ascii=False)
         if not text.strip():
             logger.debug("Huginn message ignored: empty text and no attachments")
             return
@@ -233,6 +258,9 @@ class HuginnAdapter(BasePlatformAdapter):
             logger.debug("Huginn message ignored: duplicate msg_id")
             return
         user_id = chat_id if chat_type == "dm" else sender
+        author = data.get("author_key")
+        if chat_type == "group" and isinstance(author, str) and author.startswith(sender + ":"):
+            user_id = author
         source = self.build_source(
             chat_id=chat_id, chat_type=chat_type,
             chat_name=chat_id if chat_type == "group" else sender,
@@ -246,6 +274,8 @@ class HuginnAdapter(BasePlatformAdapter):
         message = MessageEvent(
             text=text, message_type=MessageType.TEXT, source=source,
             user_id=user_id, user_name=sender, message_id=msg_id, timestamp=timestamp,
+            reply_to_message_id=data["reply_parameters"].get("message_id") if isinstance(data.get("reply_parameters"), dict) else None,
+            metadata={"huginn_callback": {"data": query["data"], "button_text": query.get("button_text", "")}} if isinstance(query, dict) else {},
         )
         # Core owns authorization, command handling, sessions and agent execution.
         logger.info("Huginn incoming message (%s): forwarding to Hermes authorization and message handling", chat_type)
@@ -260,13 +290,22 @@ class HuginnAdapter(BasePlatformAdapter):
         if not content:
             return SendResult(success=False, error="Message text is empty")
         accepted = 0
+        ids = []
+        markup = (metadata or {}).get("reply_markup")
         try:
             for offset in range(0, len(content), MAX_MESSAGE_LENGTH):
-                await self._client.send_text(chat_id, content[offset:offset + MAX_MESSAGE_LENGTH])
+                part = content[offset:offset + MAX_MESSAGE_LENGTH]
+                # Attach a keyboard to the final chunk only.
+                if markup is not None and offset + MAX_MESSAGE_LENGTH >= len(content):
+                    result = await self._client.send_text(chat_id, part, reply_markup=markup)
+                else:
+                    result = await self._client.send_text(chat_id, part)
+                if isinstance(result.get("message_id"), str):
+                    ids.append(result["message_id"])
                 accepted += 1
-            # Bot API does not return a message ID. Do not invent one for edits/receipts.
+            # Old Bot API versions do not return IDs; retain their text-only compatibility.
             logger.info("Huginn outgoing text accepted by Bot API (chunks=%s; remote delivery unconfirmed)", accepted)
-            return SendResult(success=True, raw_response={"status": "ok", "accepted_chunks": accepted})
+            return SendResult(success=True, message_id=ids[-1] if ids else None, raw_response={"status": "ok", "accepted_chunks": accepted, "message_ids": ids})
         except (HuginnAPIError, ValueError) as exc:
             # POST may already have committed: retrying blindly would duplicate a reply.
             logger.warning("Huginn outgoing text failed after %s accepted chunks: %s", accepted, exc)
@@ -278,14 +317,26 @@ class HuginnAdapter(BasePlatformAdapter):
         if not self._client:
             return SendResult(success=False, error="Huginn is not connected")
         try:
-            data = await self._client.send_file(chat_id, file_path, caption or "", file_name)
+            kwargs = {"reply_markup": metadata["reply_markup"]} if metadata and "reply_markup" in metadata else {}
+            data = await self._client.send_file(chat_id, file_path, caption or "", file_name, **kwargs)
             logger.info("Huginn outgoing document accepted by Bot API (remote delivery unconfirmed)")
-            return SendResult(success=True, raw_response=data)
+            return SendResult(success=True, message_id=data.get("message_id"), raw_response=data)
         except OSError:
             logger.warning("Huginn outgoing document failed: cannot read the attachment")
             return SendResult(success=False, error="Cannot read the attachment")
         except (HuginnAPIError, ValueError) as exc:
             logger.warning("Huginn outgoing document failed: %s", exc)
+            return SendResult(success=False, error=str(exc), retryable=False)
+
+    async def edit_message(self, chat_id, message_id, content, *, finalize=False) -> SendResult:
+        if not self._client:
+            return SendResult(success=False, error="Huginn is not connected")
+        if len(content) > MAX_MESSAGE_LENGTH:
+            return SendResult(success=False, error="Edited text exceeds message limit")
+        try:
+            result = await self._client.edit_message(chat_id, message_id, text=content)
+            return SendResult(success=True, message_id=message_id, raw_response=result)
+        except (HuginnAPIError, ValueError) as exc:
             return SendResult(success=False, error=str(exc), retryable=False)
 
     async def get_chat_info(self, chat_id):
@@ -332,7 +383,8 @@ def register(ctx) -> None:
         target_ref_syntax_fn=_parse_target_ref, parse_target_ref_fn=_parse_target_ref,
         max_message_length=MAX_MESSAGE_LENGTH, emoji="🐦", display_tier="minimal",
         platform_hint=(
-            "You are chatting through Huginn Messenger. Replies are plain text. "
+            "You are chatting through Huginn Messenger. Use clarify for questions with choices: it shows inline buttons and returns the selected answer. "
+            "Incoming button presses include the button label, callback_data and the original message id. "
             "Local documents can be uploaded, but incoming attachments cannot be read. "
             "Sending confirms local acceptance, not delivery to the recipient."
         ),
