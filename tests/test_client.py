@@ -38,6 +38,12 @@ async def test_http_contract_and_timeout(tmp_path):
         assert b'filename="report.txt"' in requests[-1].content
         assert b"file content" in requests[-1].content
         assert b"caption" in requests[-1].content
+        reply = {"message_id": "original"}
+        await client.send_text("alice:key", "reply", reply_parameters=reply)
+        assert json.loads(requests[-1].content) == {"chat_id": "alice:key", "text": "reply", "reply_parameters": reply}
+        await client.send_file("alice:key", str(file), reply_parameters=reply)
+        assert b'name="reply_parameters"' in requests[-1].content
+        assert json.dumps(reply).encode() in requests[-1].content
         assert all(request.url.path.startswith("/prefix/api/v1/") for request in requests)
     finally:
         await client.close()

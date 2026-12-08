@@ -156,7 +156,7 @@ hermes logs gateway -f
 Уровень INFO показывает последовательность:
 
 ```text
-Huginn plugin loading (version 0.2.0)
+Huginn plugin loading (version 0.2.1)
 Huginn platform registered; waiting for gateway configuration
 Huginn connecting to Bot API ...
 Huginn connected: Bot API authentication succeeded; long polling started
@@ -270,3 +270,14 @@ HERMES_AGENT_PATH=/path/to/hermes-agent python -m pytest -q
 Тестовый `HERMES_HOME` создаётся во временном каталоге, пользовательский профиль
 не используется. Инструкция по интерфейсу плагина:
 [Adding a Platform Adapter](https://hermes-agent.nousresearch.com/docs/developer-guide/adding-platform-adapters).
+
+## Обычные reply (0.2.1)
+
+`send(..., reply_to=message_id)` и `send_document(..., reply_to=message_id)`
+передают `reply_parameters: {"message_id": message_id}` в Bot API для каждого
+фрагмента текста или файла. Клавиатура не требуется. На уровне `HuginnClient`
+доступен аргумент `reply_parameters` у `send_text` и `send_file`.
+Входящее поле становится `MessageEvent.reply_to_message_id` и попадает в
+штатную обработку Hermes. Нужен обновлённый Bot API с общей поддержкой reply;
+для ответов из UI также требуется Flutter с передачей ID. Старые текстовые
+цитаты без этого поля остаются без `reply_to_message_id`.

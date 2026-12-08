@@ -108,23 +108,33 @@ class HuginnClient:
             raise HuginnAPIError("Huginn Bot API did not acknowledge local acceptance")
         return data
 
-    async def send_text(self, chat_id: str, text: str, *, reply_markup: dict | None = None) -> dict:
+    async def send_text(self, chat_id: str, text: str, *, reply_markup: dict | None = None, reply_parameters: dict | None = None) -> dict:
         if not chat_id or not text:
             raise ValueError("chat_id and text are required")
+        body = {"chat_id": chat_id, "text": text}
+        if reply_markup is not None:
+            body["reply_markup"] = reply_markup
+        if reply_parameters is not None:
+            body["reply_parameters"] = reply_parameters
         return self._accepted(await self._request(
-            "POST", "/api/v1/messages", json={"chat_id": chat_id, "text": text, **({"reply_markup": reply_markup} if reply_markup is not None else {})},
+            "POST", "/api/v1/messages", json=body,
         ))
 
-    async def send_file(self, chat_id: str, file_path: str, caption: str = "", file_name: str | None = None, *, reply_markup: dict | None = None) -> dict:
+    async def send_file(self, chat_id: str, file_path: str, caption: str = "", file_name: str | None = None, *, reply_markup: dict | None = None, reply_parameters: dict | None = None) -> dict:
         if not chat_id:
             raise ValueError("chat_id is required")
         path = Path(file_path)
         if path.stat().st_size > self.MAX_FILE_BYTES:
             raise ValueError("Huginn file uploads are limited to 63 MiB")
+        fields = {"chat_id": chat_id, "caption": caption}
+        if reply_markup is not None:
+            fields["reply_markup"] = json.dumps(reply_markup, ensure_ascii=False)
+        if reply_parameters is not None:
+            fields["reply_parameters"] = json.dumps(reply_parameters, ensure_ascii=False)
         with path.open("rb") as stream:
             return self._accepted(await self._request(
                 "POST", "/api/v1/files",
-                data={"chat_id": chat_id, "caption": caption, **({"reply_markup": json.dumps(reply_markup, ensure_ascii=False)} if reply_markup is not None else {})},
+                data=fields,
                 files={"file": (Path(file_name).name if file_name else path.name, stream, "application/octet-stream")},
             ))
 
