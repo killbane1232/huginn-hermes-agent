@@ -53,7 +53,7 @@ async def test_lifecycle_and_message_diagnostics_reach_gateway_file(config, inco
         logger.setLevel(previous_level)
         handler.close()
     log = file.read_text()
-    for expected in ("plugin loading (version 0.1.1)", "platform registered", "connecting to Bot API",
+    for expected in (f"plugin loading (version {hermes_huginn.__version__})", "platform registered", "connecting to Bot API",
                      "authentication succeeded", "polling active", "incoming message (dm)",
                      "duplicate msg_id", "own outgoing message", "Huginn disconnected"):
         assert expected in log
