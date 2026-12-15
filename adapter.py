@@ -8,6 +8,7 @@ import logging
 import json
 from collections import OrderedDict
 from datetime import datetime, timezone
+from os import PathLike
 from uuid import UUID
 
 from gateway.config import Platform, PlatformConfig
@@ -92,6 +93,14 @@ def _parse_target_ref(ref: str) -> tuple[str, None] | None:
         return ref, None
     except ValueError:
         return None
+
+
+def _failed_send(exc, **progress) -> SendResult:
+    """Keep ambiguous POST outcomes distinct from local validation failures."""
+    outcome = exc.outcome if isinstance(exc, HuginnAPIError) else "not_sent"
+    saved_id = exc.saved_message_id if isinstance(exc, HuginnAPIError) else None
+    return SendResult(success=False, message_id=saved_id, error=str(exc), retryable=False,
+                      raw_response={**progress, "outcome": outcome})
 
 
 class HuginnAdapter(HuginnButtonsMixin, BasePlatformAdapter):
@@ -309,8 +318,7 @@ class HuginnAdapter(HuginnButtonsMixin, BasePlatformAdapter):
         except (HuginnAPIError, ValueError) as exc:
             # POST may already have committed: retrying blindly would duplicate a reply.
             logger.warning("Huginn outgoing text failed after %s accepted chunks: %s", accepted, exc)
-            return SendResult(success=False, error=str(exc), retryable=False,
-                              raw_response={"accepted_chunks": accepted})
+            return _failed_send(exc, accepted_chunks=accepted, message_ids=ids)
 
     async def send_document(self, chat_id, file_path, caption=None, file_name=None,
                             reply_to=None, metadata=None, **kwargs) -> SendResult:
@@ -328,7 +336,7 @@ class HuginnAdapter(HuginnButtonsMixin, BasePlatformAdapter):
             return SendResult(success=False, error="Cannot read the attachment")
         except (HuginnAPIError, ValueError) as exc:
             logger.warning("Huginn outgoing document failed: %s", exc)
-            return SendResult(success=False, error=str(exc), retryable=False)
+            return _failed_send(exc)
 
     async def edit_message(self, chat_id, message_id, content, *, finalize=False) -> SendResult:
         if not self._client:
@@ -353,22 +361,52 @@ class HuginnAdapter(HuginnButtonsMixin, BasePlatformAdapter):
 async def _standalone_send(pconfig, chat_id, message, *, thread_id=None,
                            media_files=None, force_document=False) -> dict:
     # Outbound-only: never connect/poll, which would steal the gateway's events.
+    attachments = list(media_files or ())
+    if not message and not attachments:
+        return {"error": "Message text and attachments are empty"}
     adapter = HuginnAdapter(pconfig)
     adapter._client = adapter._make_client()
+    progress = {"accepted_chunks": 0, "accepted_attachments": 0, "message_ids": []}
+
+    def failed(result, part, index):
+        # Some Hermes callers only display "error". Include the safe counts there too.
+        outcome = (result.raw_response or {}).get("outcome", "not_sent")
+        remaining = len(attachments) - (index if part == "attachment" else 0)
+        total_chunks = (len(message or "") + MAX_MESSAGE_LENGTH - 1) // MAX_MESSAGE_LENGTH
+        skipped_chunks = total_chunks - index if part == "text" else 0
+        error = (
+            f"Huginn {part} {index} failed ({outcome}). "
+            f"Accepted {progress['accepted_chunks']} text chunks and "
+            f"{progress['accepted_attachments']} attachments. "
+            f"Skipped {skipped_chunks} text chunks and {remaining} attachments. {result.error}"
+        )
+        if outcome == "unknown" or progress["accepted_chunks"] or progress["accepted_attachments"]:
+            error += " Check history before resending."
+        return {**progress, "success": False, "error": error, "retryable": False,
+                "failed_part": part, "failed_index": index, "outcome": outcome,
+                "saved_message_id": result.message_id, "skipped_chunks": skipped_chunks,
+                "skipped_attachments": remaining}
+
     try:
         if message:
             result = await adapter.send(chat_id, message)
+            details = result.raw_response or {}
+            progress["accepted_chunks"] = details.get("accepted_chunks", 0)
+            progress["message_ids"].extend(details.get("message_ids", []))
             if not result.success:
-                return {"error": result.error}
-        for item in media_files or []:
+                return failed(result, "text", progress["accepted_chunks"] + 1)
+        for index, item in enumerate(attachments, 1):
             # Hermes outbound routing carries (path, is_voice) pairs.
-            path = item[0] if isinstance(item, (tuple, list)) else item
+            path = item[0] if isinstance(item, (tuple, list)) and item else item
+            if not isinstance(path, (str, PathLike)) or not path:
+                return failed(SendResult(success=False, error="Invalid attachment"), "attachment", index)
             result = await adapter.send_document(chat_id, path)
             if not result.success:
-                return {"error": result.error}
-        if not message and not media_files:
-            return {"error": "Message text and attachments are empty"}
-        return {"success": True, "platform": "huginn", "chat_id": chat_id}
+                return failed(result, "attachment", index)
+            progress["accepted_attachments"] += 1
+            if isinstance(result.message_id, str):
+                progress["message_ids"].append(result.message_id)
+        return {**progress, "success": True, "platform": "huginn", "chat_id": chat_id}
     finally:
         await adapter._client.close()
 
