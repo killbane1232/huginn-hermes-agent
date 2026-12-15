@@ -11,9 +11,12 @@ import httpx
 
 
 class HuginnAPIError(RuntimeError):
-    def __init__(self, message: str, *, status_code: int | None = None):
+    def __init__(self, message: str, *, status_code: int | None = None,
+                 saved_message_id: str | None = None, outcome: str = "unknown"):
         super().__init__(message)
         self.status_code = status_code
+        self.saved_message_id = saved_message_id
+        self.outcome = outcome
 
 
 def validate_url(value: str) -> str:
@@ -76,6 +79,7 @@ class HuginnClient:
             raise HuginnAPIError(
                 f"Huginn Bot API returned HTTP {response.status_code}",
                 status_code=response.status_code,
+                outcome="rejected" if 400 <= response.status_code < 500 else "unknown",
             )
         try:
             return response.json()
@@ -106,6 +110,15 @@ class HuginnClient:
     def _accepted(data) -> dict:
         if not isinstance(data, dict) or data.get("status") != "ok":
             raise HuginnAPIError("Huginn Bot API did not acknowledge local acceptance")
+        message = data.get("message")
+        if isinstance(message, dict) and message.get("send_error"):
+            saved_id = data.get("message_id") or message.get("msg_id")
+            # Never include the raw server error or attachment metadata in logs.
+            raise HuginnAPIError(
+                "Huginn saved the message but could not queue it for delivery",
+                saved_message_id=saved_id if isinstance(saved_id, str) else None,
+                outcome="saved_error",
+            )
         return data
 
     async def send_text(self, chat_id: str, text: str, *, reply_markup: dict | None = None, reply_parameters: dict | None = None) -> dict:
