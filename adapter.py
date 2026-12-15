@@ -103,6 +103,15 @@ def _failed_send(exc, **progress) -> SendResult:
                       raw_response={**progress, "outcome": outcome})
 
 
+def _queue_owner(me: dict) -> tuple[str, str, str]:
+    """Include the account key even when a replacement database reuses a device."""
+    device = me.get("peer_id") or me.get("id") or ""
+    key = me.get("peer_key", "")
+    if not isinstance(device, str) or not isinstance(key, str) or not (device or key):
+        raise HuginnAPIError("Huginn Bot API returned no usable bot identity")
+    return device, key, me["username"]
+
+
 class HuginnAdapter(HuginnButtonsMixin, BasePlatformAdapter):
     MAX_MESSAGE_LENGTH = MAX_MESSAGE_LENGTH
     serial_receive_loop = True
@@ -115,6 +124,9 @@ class HuginnAdapter(HuginnButtonsMixin, BasePlatformAdapter):
         self._poll_task: asyncio.Task | None = None
         self._worker_task: asyncio.Task | None = None
         self._queue: asyncio.Queue = asyncio.Queue(maxsize=256)
+        self._pending_event: dict | None = None
+        self._owner: tuple[str, str, str] | None = None
+        self._verified = asyncio.Event()
         self._cards = OrderedDict()
         self._button_lock = asyncio.Lock()
         self._seen: OrderedDict[tuple[str, str], None] = OrderedDict()
@@ -131,13 +143,21 @@ class HuginnAdapter(HuginnButtonsMixin, BasePlatformAdapter):
         self._client = self._make_client()
         try:
             me = await self._client.get_me()
-            self._username = me["username"]
-            identity = me.get("peer_id") or me.get("id") or self._url
+            owner = _queue_owner(me)
+            identity = owner[0] or self._url
             if not self._acquire_platform_lock("huginn", identity, "Huginn Bot API event consumer"):
                 logger.error("Huginn connection stopped: could not acquire the Bot API consumer lock")
                 await self._client.close()
                 self._client = None
                 return False
+            # Only replace local state after the new consumer lock succeeds.
+            if owner != self._owner:
+                self._queue = asyncio.Queue(maxsize=self._queue.maxsize)
+                self._pending_event = None
+                self._seen.clear()
+                self._owner = owner
+            self._username = me["username"]
+            self._verified.set()
             self._mark_connected()
             self._wire_plugin_handlers(None)
             self._worker_task = asyncio.create_task(self._work(), name="huginn-messages")
@@ -180,6 +200,15 @@ class HuginnAdapter(HuginnButtonsMixin, BasePlatformAdapter):
         healthy = False
         while self._running:
             try:
+                if self._owner is not None and not self._verified.is_set():
+                    if _queue_owner(await self._client.get_me()) != self._owner:
+                        reason = "Huginn bot changed during polling. Check the Bot API and reconnect"
+                        logger.error(reason)
+                        self._set_fatal_error("huginn_account", reason, retryable=False)
+                        await self.disconnect()
+                        await self._notify_fatal_error()
+                        return
+                    self._verified.set()
                 event = await self._client.get_update(self._poll_timeout)
                 if not healthy:
                     logger.info("Huginn polling active: Bot API returned a valid update response")
@@ -196,6 +225,7 @@ class HuginnAdapter(HuginnButtonsMixin, BasePlatformAdapter):
                     else:
                         await self._queue.put(event)
             except HuginnAPIError as exc:
+                self._verified.clear()
                 healthy = False
                 if exc.status_code in {401, 403, 404}:
                     logger.error("Huginn polling stopped: %s; check Bot API URL/token and restart the gateway", exc)
@@ -209,7 +239,13 @@ class HuginnAdapter(HuginnButtonsMixin, BasePlatformAdapter):
 
     async def _work(self) -> None:
         while self._running:
-            event = await self._queue.get()
+            if self._pending_event is None:
+                self._pending_event = await self._queue.get()
+            # A poll may have failed while get() was asleep. Retain the head
+            # of the queue if disconnected while waiting to verify the owner.
+            while not self._verified.is_set():
+                await self._verified.wait()
+            event, self._pending_event = self._pending_event, None
             try:
                 await self._receive(event)
             except Exception:
